@@ -8,6 +8,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+trap {
+    [Console]::Error.WriteLine('Release packaging failed. The candidate ZIP was not accepted.')
+    exit 1
+}
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $buildDirectory = Join-Path $projectRoot "bin\$Configuration"
 $manifestPath = Join-Path $buildDirectory 'CrescentAtlas.json'
@@ -46,32 +50,18 @@ foreach ($requiredPath in @(
     $englishAfkNineMinutePath
 )) {
     if (-not (Test-Path -LiteralPath $requiredPath -PathType Leaf)) {
-        throw "Required build output is missing: $requiredPath"
+        throw 'Required build output is missing.'
     }
-}
-
-$manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-if ($manifest.InternalName -ne 'CrescentAtlas') {
-    throw "Generated manifest has an invalid InternalName: $($manifest.InternalName)"
-}
-if ($manifest.DalamudApiLevel -ne 15) {
-    throw "Generated manifest has an invalid DalamudApiLevel: $($manifest.DalamudApiLevel)"
-}
-if ($manifest.AssemblyVersion -ne "$Version.0") {
-    throw "Generated manifest version $($manifest.AssemblyVersion) does not match $Version.0"
 }
 
 $resolvedOutput = [IO.Path]::GetFullPath((Join-Path $projectRoot $OutputPath))
 if (-not $resolvedOutput.StartsWith(
         $projectRoot + [IO.Path]::DirectorySeparatorChar,
         [StringComparison]::OrdinalIgnoreCase)) {
-    throw "Output path must stay inside the project directory: $resolvedOutput"
-}
-if (Test-Path -LiteralPath $resolvedOutput) {
-    Remove-Item -LiteralPath $resolvedOutput -Force
+    throw 'Output path must stay inside the project directory.'
 }
 
-Compress-Archive -LiteralPath @(
+$requiredFiles = @(
     $assemblyPath,
     $dependenciesPath,
     $manifestPath,
@@ -88,41 +78,28 @@ Compress-Archive -LiteralPath @(
     $englishAfkFiveMinutePath,
     $englishAfkSevenMinutePath,
     $englishAfkNineMinutePath
-) -DestinationPath $resolvedOutput
-
-$archive = [IO.Compression.ZipFile]::OpenRead($resolvedOutput)
+)
+$stagedZip = Join-Path (Split-Path -Parent $resolvedOutput) ".candidate-$([guid]::NewGuid().ToString('N')).zip"
 try {
-    $entryNames = @($archive.Entries | ForEach-Object FullName)
-    $expectedNames = @(
-        'CrescentAtlas.dll',
-        'CrescentAtlas.deps.json',
-        'CrescentAtlas.json',
-        'CrescentAtlas.FateSpawn.wav',
-        'CrescentAtlas.PotAlert.ja.wav',
-        'CrescentAtlas.PotAppeared.ja.wav',
-        'CrescentAtlas.PotOneMinute.ja.wav',
-        'CrescentAtlas.PotAlert.en.wav',
-        'CrescentAtlas.PotAppeared.en.wav',
-        'CrescentAtlas.PotOneMinute.en.wav',
-        'CrescentAtlas.AfkFiveMinute.ja.wav',
-        'CrescentAtlas.AfkSevenMinute.ja.wav',
-        'CrescentAtlas.AfkNineMinute.ja.wav',
-        'CrescentAtlas.AfkFiveMinute.en.wav',
-        'CrescentAtlas.AfkSevenMinute.en.wav',
-        'CrescentAtlas.AfkNineMinute.en.wav'
-    )
-    if (Compare-Object -ReferenceObject $expectedNames -DifferenceObject $entryNames) {
-        throw "Release archive contains unexpected entries: $($entryNames -join ', ')"
+    Compress-Archive -LiteralPath $requiredFiles -DestinationPath $stagedZip
+    $publicMetadata = @('README.md', 'CrescentAtlas.json', 'images/icon-v1.png', 'images/icon-v44.png') |
+        ForEach-Object { Join-Path $projectRoot $_ }
+    & (Join-Path $PSScriptRoot 'Test-ReleasePrivacy.ps1') -ZipPath $stagedZip -Version $Version -PublicMetadataPath $publicMetadata
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Release package rejected by the privacy check.'
     }
+    [IO.File]::Move($stagedZip, $resolvedOutput, $true)
 }
 finally {
-    $archive.Dispose()
+    if ([IO.File]::Exists($stagedZip)) {
+        [IO.File]::Delete($stagedZip)
+    }
 }
 
 $hash = Get-FileHash -Algorithm SHA256 -LiteralPath $resolvedOutput
 [pscustomobject]@{
-    Path = $resolvedOutput
-    Version = $manifest.AssemblyVersion
+    FileName = [IO.Path]::GetFileName($resolvedOutput)
+    Version = "$Version.0"
     Bytes = (Get-Item -LiteralPath $resolvedOutput).Length
     Sha256 = $hash.Hash
 }

@@ -1,13 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project Sdk="Dalamud.NET.Sdk/15.0.0">
   <PropertyGroup>
-    <Version>0.1.103</Version>
+    <Version>0.1.104</Version>
     <PackageProjectUrl>https://github.com/miqote69/CrescentAtlas</PackageProjectUrl>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <IsPackable>false</IsPackable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <IconUrl>https://raw.githubusercontent.com/miqote69/CrescentAtlas/main/images/icon-v44.png</IconUrl>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
+    <PathMap>$([MSBuild]::EnsureTrailingSlash('$(MSBuildProjectDirectory)'))=/_/</PathMap>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(Configuration)' == 'Release'">
+    <SourceRoot Include="$([MSBuild]::EnsureTrailingSlash('$(MSBuildProjectDirectory)'))" />
+  </ItemGroup>
   <ItemGroup>
     <Compile Remove="tests\**\*.cs" />
     <Content Include="Assets\Audio\CrescentAtlas.FateSpawn.wav">

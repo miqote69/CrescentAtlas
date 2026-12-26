@@ -37,16 +37,55 @@ jobs:
         run: |
           $tag = $env:RELEASE_TAG
           if ($tag -notmatch '^v(?<version>\d+\.\d+\.\d+)$') {
-            throw "Release tag must use vMAJOR.MINOR.PATCH: $tag"
+            throw 'Release tag must use vMAJOR.MINOR.PATCH.'
           }
 
-          $assetUrl = gh release view $tag --repo "${{ github.repository }}" --json assets --jq '.assets[] | select(.name == "CrescentAtlas.zip") | .url'
-          if (-not $assetUrl) {
-            throw "CrescentAtlas.zip is missing from release $tag."
+          $version = $Matches.version
+          $candidate = [version]"$version.0"
+          $feedPath = '.dalamud/28697c261336424a9d35de1061b38ff5cd17988128874284af1af644/repo.json'
+          $current = @(Get-Content -LiteralPath $feedPath -Raw | ConvertFrom-Json | Where-Object InternalName -CEQ 'CrescentAtlas')
+          if ($current.Count -ne 1) {
+            throw 'Current Crescent Atlas feed entry is unavailable.'
+          }
+          if ($candidate -lt [version]$current[0].AssemblyVersion -or
+              $candidate -lt [version]$current[0].TestingAssemblyVersion) {
+            throw 'Release tag would downgrade the custom repository feed.'
+          }
+
+          $releaseJson = gh release view $tag --repo "${{ github.repository }}" --json tagName,isDraft,assets 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            throw 'GitHub Release metadata is unavailable.'
+          }
+          $release = $releaseJson | ConvertFrom-Json
+          $assets = @($release.assets | Where-Object { $_.name -ceq 'CrescentAtlas.zip' -and $_.state -ceq 'uploaded' })
+          if ($release.tagName -cne $tag -or $release.isDraft -or $assets.Count -ne 1 -or
+              $assets[0].digest -cnotmatch '^sha256:[a-f0-9]{64}$') {
+            throw 'The published release ZIP or its SHA-256 is unavailable.'
+          }
+
+          $assetUrl = "https://github.com/${{ github.repository }}/releases/download/$tag/CrescentAtlas.zip"
+          $temporaryZip = Join-Path $env:RUNNER_TEMP "CrescentAtlas-$([guid]::NewGuid().ToString('N')).zip"
+          try {
+            try {
+              Invoke-WebRequest -Uri $assetUrl -OutFile $temporaryZip -TimeoutSec 60
+            }
+            catch {
+              throw 'Anonymous download of the published release ZIP failed.'
+            }
+            $assetSha256 = $assets[0].digest.Substring(7)
+            & pwsh -NoProfile -File ./scripts/Test-ReleasePrivacy.ps1 -ZipPath $temporaryZip -Version $version -ExpectedSha256 $assetSha256
+            if ($LASTEXITCODE -ne 0) {
+              throw 'Published ZIP failed the release privacy check.'
+            }
+          }
+          finally {
+            if ([IO.File]::Exists($temporaryZip)) {
+              [IO.File]::Delete($temporaryZip)
+            }
           }
 
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "version=$($Matches.version)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Generate custom repository feed
         shell: pwsh
@@ -62,8 +101,16 @@ jobs:
         shell: pwsh
         run: |
           $feedPath = '.dalamud/28697c261336424a9d35de1061b38ff5cd17988128874284af1af644/repo.json'
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          $botName = 'github-actions[bot]'
+          $botEmail = '41898282+github-actions[bot]@users.noreply.github.com'
+          $botIdentity = @('-c', "user.name=$botName", '-c', "user.email=$botEmail")
+          $identPattern = '^' + [regex]::Escape("$botName <$botEmail>") + ' \d+ [+-]\d{4}$'
+          foreach ($identityVar in @('GIT_AUTHOR_IDENT', 'GIT_COMMITTER_IDENT')) {
+            $effectiveIdentity = git @botIdentity var $identityVar 2>$null
+            if ($LASTEXITCODE -ne 0 -or $effectiveIdentity -cnotmatch $identPattern) {
+              throw 'Feed commit identity is not the GitHub Actions noreply identity.'
+            }
+          }
           git add -- $feedPath
           git diff --cached --quiet
           if ($LASTEXITCODE -eq 0) {
@@ -71,5 +118,16 @@ jobs:
             exit 0
           }
 
-          git commit -m "Update custom repository feed for ${{ steps.release.outputs.tag }}"
+          git @botIdentity commit -m "Update custom repository feed for ${{ steps.release.outputs.tag }}"
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Feed commit failed.'
+          }
+          $actualIdentity = git log -1 --format='%an <%ae>%n%cn <%ce>'
+          if ($LASTEXITCODE -ne 0 -or $actualIdentity.Count -ne 2 -or
+              @($actualIdentity | Where-Object { $_ -cne "$botName <$botEmail>" }).Count -ne 0) {
+            throw 'Feed commit metadata does not match the expected noreply identity.'
+          }
           git push origin HEAD:main
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Feed push failed.'
+          }
